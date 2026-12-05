@@ -53,7 +53,12 @@ const PREMATURE = "Looks like that command syntax didn't work right — let me v
 const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by finding where the flag is set.";
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
-function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJudgeTimeoutMs?: number) {
+function createHarness(
+	responses: MockResponse[],
+	mode?: Mode,
+	unexpectedStopJudgeTimeoutMs?: number,
+	settingsOverrides: Record<string, unknown> = {},
+) {
 	const tempDir = TempDir.createSync("@pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
@@ -66,6 +71,7 @@ function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJud
 		"todo.eager": "default",
 		"todo.reminders": false,
 		...(mode ? { "features.unexpectedStopDetection": mode } : {}),
+		...settingsOverrides,
 		modelRoles: { default: modelSelector, judge: modelSelector },
 		"retry.fallbackChains": { judge: [] },
 	});
@@ -97,8 +103,13 @@ function createHarness(responses: MockResponse[], mode?: Mode, unexpectedStopJud
 	return { session, mock };
 }
 
-async function run(responses: MockResponse[], mode?: Mode, prompt = "do the thing") {
-	const harness = createHarness(responses, mode);
+async function run(
+	responses: MockResponse[],
+	mode?: Mode,
+	prompt = "do the thing",
+	settingsOverrides: Record<string, unknown> = {},
+) {
+	const harness = createHarness(responses, mode, undefined, settingsOverrides);
 	await harness.session.prompt(prompt);
 	await harness.session.waitForIdle();
 	return harness;
@@ -205,10 +216,202 @@ describe("AgentSession unexpected stop guard", () => {
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
 	});
+	it("nudges a text stop ending in a colon in mechanical mode without consulting the judge", async () => {
+		// A trailing colon means the message ended mid-thought: truncated, not done.
+		const spy = spyClassifier(false);
+		const { session, mock } = await createHarness([
+			textStop("One clarification before I rewire — resetting `origin/main` is destructive:"),
+			{ content: ["proceeding with the rewire"], stopReason: "stop" },
+		]);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(2);
+		expect(assistantText(session)).toContain("proceeding with the rewire");
+		expect(reminderCount(session)).toBe(1);
+	});
+
+	it("nudges a text stop ending in an ellipsis in smart mode without consulting the judge", async () => {
+		// Same truncation signal in smart mode: short-circuit before the judge
+		// so a slow gateway verdict and a wrong NO are both out of the picture.
+		const spy = spyClassifier(false);
+		const { session, mock } = await createHarness(
+			[textStop("Let me verify the build output first..."), { content: ["build is green"], stopReason: "stop" }],
+			"smart",
+		);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		// The truncated stop must bypass the judge; the post-nudge terminal stop
+		// ("build is green") answers the nudge, so it skips the judge too.
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(2);
+		expect(assistantText(session)).toContain("build is green");
+		expect(reminderCount(session)).toBe(1);
+	});
+
+	it("does not retry a smart-mode stop whose last line asks a question", async () => {
+		// A trailing `?` waits on the user: normal end of turn, never judged.
+		const spy = spyClassifier(true);
+		const { session, mock } = await createHarness(
+			[textStop("Found a stale cache. Should I clear it and rerun?")],
+			"smart",
+		);
+
+		await session.prompt("fix the failing test");
+		await session.waitForIdle();
+
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(1);
+		expect(reminderCount(session)).toBe(0);
+	});
+
+	it("does not retry a stop ending in an Arabic question mark", async () => {
+		// `؟` is the same wait-on-user signal as `?`, including for
+		// non-Latin text the old ASCII-only word check would have missed.
+		const spy = spyClassifier(true);
+		const { session, mock } = await createHarness([textStop("حافظه پنهان قدیمی است. آیا پاکش کنم؟")], "smart");
+
+		await session.prompt("fix the failing test");
+		await session.waitForIdle();
+
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(1);
+		expect(reminderCount(session)).toBe(0);
+	});
+
+	it("does not retry a stop ending in a fullwidth question mark", async () => {
+		// `？` (U+FF1F) is the same wait-on-user signal as `?` for CJK text.
+		const spy = spyClassifier(true);
+		const { session, mock } = await createHarness([textStop("キャッシュが古いです。クリアしますか？")], "smart");
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(1);
+		expect(reminderCount(session)).toBe(0);
+	});
+
+	it("does not retry a mechanical-mode stop whose last line asks a question", async () => {
+		// A visible question is a normal end of turn even though mechanical
+		// mode otherwise retries nothing visible without consulting the judge.
+		const spy = spyClassifier(true);
+		const { session, mock } = await createHarness([
+			textStop("Two options:\n1. Keep the flag.\n2. Drop it.\nWhich one should I use?"),
+		]);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(1);
+		expect(reminderCount(session)).toBe(0);
+	});
+
+	it("still nudges when the stop ends mid-thought even with a quoted mid-text question", async () => {
+		// Only a trailing question counts: a `?` wrapped in quotes mid-text
+		// with a trailing colon is truncation, not waiting on the user.
+		const spy = spyClassifier(false);
+		const { session, mock } = await createHarness([
+			textStop('One clarification before I rewire — did you mean "reset origin/main"? Continuing:'),
+			{ content: ["proceeding with the rewire"], stopReason: "stop" },
+		]);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(spy).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(2);
+		expect(assistantText(session)).toContain("proceeding with the rewire");
+		expect(reminderCount(session)).toBe(1);
+	});
+
+	it("still nudges when only an earlier sentence asks a question", async () => {
+		// A `?` answered mid-turn must not exempt a trailing promised action
+		// (smart verdict YES still nudges once). No `ing` heuristic needed:
+		// the `?` sits mid-text, not at the end, regardless of what follows.
+		const judgePrompts = stubJudgeVerdict("YES");
+		const { session, mock } = await createHarness(
+			[
+				textStop("Why is this slow? I see it now. Applying the fix next."),
+				textStop("That was the full answer; nothing more to add."),
+			],
+			"smart",
+		);
+
+		await session.prompt("fix the parser bug");
+		await session.waitForIdle();
+
+		expect(judgePrompts).toHaveLength(1);
+		expect(mock.calls).toHaveLength(2);
+		expect(reminderCount(session)).toBe(1);
+	});
+
+	it("still judges a bare question mark with no words", async () => {
+		// Bare punctuation is not a question: the guard stays out and the
+		// judge decides (NO verdict here ends the turn normally).
+		const judgePrompts = stubJudgeVerdict("NO");
+		const { session, mock } = await createHarness([textStop("?")], "smart");
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(judgePrompts).toHaveLength(1);
+		expect(mock.calls).toHaveLength(1);
+		expect(reminderCount(session)).toBe(0);
+	});
+
+	it("renders the default cap of 20 in the retry reminder", async () => {
+		const { session, mock } = await createHarness([
+			thinkingStop("first thought"),
+			{ content: ["done now"], stopReason: "stop" },
+		]);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		const reminder = session.agent.state.messages.find(
+			message => message.role === "developer" && JSON.stringify(message.content).includes("Attempt #"),
+		);
+		if (reminder?.role !== "developer") throw new Error("expected developer reminder");
+		const text =
+			typeof reminder.content === "string"
+				? reminder.content
+				: reminder.content.map(part => (part.type === "text" ? part.text : "")).join("");
+		expect(text).toContain("Attempt #1/20");
+	});
+
+	it("stops thinking-only retries at features.unexpectedStopMaxRetries", async () => {
+		const { session, mock } = await createHarness(
+			[
+				thinkingStop("first thought"),
+				thinkingStop("second thought"),
+				thinkingStop("third thought"),
+				{ content: ["unreachable"], stopReason: "stop" },
+			],
+			undefined,
+			undefined,
+			{ "features.unexpectedStopMaxRetries": 1 },
+		);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(reminderCount(session)).toBe(1);
+		expect(assistantText(session)).not.toContain("unreachable");
+	});
 
 	it("caps unexpected stop retries at three attempts", async () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const { session, mock } = await run(["1", "2", "3", "4"].map(thinkingStop), "smart");
+		const { session, mock } = await run(["1", "2", "3", "4"].map(thinkingStop), "smart", "do the thing", {
+			"features.unexpectedStopMaxRetries": 3,
+		});
 
 		expect(mock.calls).toHaveLength(4);
 		expect(reminderCount(session)).toBe(3);

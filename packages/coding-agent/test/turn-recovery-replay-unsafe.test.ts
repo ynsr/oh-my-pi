@@ -126,6 +126,7 @@ interface HostOptions {
 	modelRoles?: Record<string, string>;
 	shakeSucceeds?: boolean;
 	contextFits?: boolean;
+	settingsOverrides?: Record<string, unknown>;
 }
 
 function createHost(current: Model = model, options: HostOptions = {}): TurnRecoveryHost {
@@ -133,6 +134,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		"retry.baseDelayMs": 1,
 		...(options.fallbackChains ? { "retry.fallbackChains": options.fallbackChains } : {}),
 		...(options.modelRoles ? { modelRoles: options.modelRoles } : {}),
+		...(options.settingsOverrides ?? {}),
 	});
 	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
 	const state = { messages: options.messages ?? [] };
@@ -766,7 +768,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		],
 	])("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source) => {
 		const message = turn();
-		const { recovery, messages, continues } = continuationHost(message);
+		const { recovery, messages, continues } = continuationHost(message, {
+			settingsOverrides: { "features.turnRecoveryMaxRetries": 3 },
+		});
 		expect(recovery.isRetryableError(message)).toBe(false);
 		expect(recovery.classifyResolvedInterruptedToolTurn(message)).toBeUndefined();
 		expect(handle(recovery, message)).toBe(true);

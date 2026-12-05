@@ -96,6 +96,13 @@ import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 
 import {
+	FORK_UNEXPECTED_STOP_TIMEOUT_MS,
+	forkHasTruncatedSuffix,
+	forkLastLineHasQuestion,
+	forkTurnRecoveryMaxRetries,
+	forkUnexpectedStopMaxRetries,
+} from "./turn-recovery-fork";
+import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetry,
 	cfgRetryEnabled,
@@ -105,15 +112,10 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
-const UNEXPECTED_STOP_MAX_RETRIES = 3;
-// Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
-// while the client aborted at 4s, dropping the verdict and skipping the nudge).
-// Matches the 15s judgment-adjacent budgets (auth-gateway strict probe,
-// auto-graph pick) so a slow-but-healthy verdict still lands.
-const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
-const EMPTY_STOP_MAX_RETRIES = 3;
-const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
-const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
+// Fork: 60s judge verdict budget (upstream: 15s) — gateway-routed judges can
+// take well past the old 4s budget (observed YES at 12.2s). Esc still
+// interrupts via the linked session abort signal. See ./turn-recovery-fork.ts.
+const UNEXPECTED_STOP_TIMEOUT_MS = FORK_UNEXPECTED_STOP_TIMEOUT_MS;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
@@ -780,7 +782,7 @@ export class TurnRecovery {
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 
 		this.#malformedFunctionCallRetryCount++;
-		if (this.#malformedFunctionCallRetryCount > MALFORMED_FUNCTION_CALL_MAX_RETRIES) {
+		if (this.#malformedFunctionCallRetryCount > this.#turnRecoveryMaxRetries()) {
 			logger.warn("Assistant kept emitting malformed function calls after retry cap", {
 				attempts: this.#malformedFunctionCallRetryCount - 1,
 				model: message.model,
@@ -802,7 +804,7 @@ export class TurnRecovery {
 					type: "text",
 					text: prompt.render(malformedFunctionCallRetryTemplate, {
 						retryCount: this.#malformedFunctionCallRetryCount,
-						maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
+						maxRetries: this.#turnRecoveryMaxRetries(),
 					}),
 				},
 			],
@@ -852,7 +854,7 @@ export class TurnRecovery {
 		if (!hasText) return false;
 
 		this.#streamStallContinueCount++;
-		if (this.#streamStallContinueCount > STREAM_STALL_CONTINUE_MAX_RETRIES) {
+		if (this.#streamStallContinueCount > this.#turnRecoveryMaxRetries()) {
 			logger.warn("Stream kept stalling after committed text past retry cap", {
 				attempts: this.#streamStallContinueCount - 1,
 				model: message.model,
@@ -875,7 +877,7 @@ export class TurnRecovery {
 					type: "text",
 					text: prompt.render(streamStallContinueTemplate, {
 						retryCount: this.#streamStallContinueCount,
-						maxRetries: STREAM_STALL_CONTINUE_MAX_RETRIES,
+						maxRetries: this.#turnRecoveryMaxRetries(),
 					}),
 				},
 			],
@@ -1248,7 +1250,7 @@ export class TurnRecovery {
 		}
 
 		this.#emptyStopRetryCount++;
-		if (this.#emptyStopRetryCount > EMPTY_STOP_MAX_RETRIES) {
+		if (this.#emptyStopRetryCount > this.#turnRecoveryMaxRetries()) {
 			const attempts = this.#emptyStopRetryCount - 1;
 			this.#emptyStopRetryCount = 0;
 			const outputTokens = assistantMessage.usage.output;
@@ -1308,7 +1310,7 @@ export class TurnRecovery {
 		});
 		logger.info("Empty-stop retry scheduled", {
 			attempt: this.#emptyStopRetryCount,
-			maxAttempts: EMPTY_STOP_MAX_RETRIES,
+			maxAttempts: this.#turnRecoveryMaxRetries(),
 			model: assistantMessage.model,
 			provider: assistantMessage.provider,
 			stopReason: assistantMessage.stopReason,
@@ -1328,7 +1330,7 @@ export class TurnRecovery {
 	#emptyStopRetryReminder(): string {
 		return prompt.render(emptyStopRetryTemplate, {
 			retryCount: this.#emptyStopRetryCount,
-			maxRetries: EMPTY_STOP_MAX_RETRIES,
+			maxRetries: this.#turnRecoveryMaxRetries(),
 		});
 	}
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {
@@ -1345,13 +1347,19 @@ export class TurnRecovery {
 			.filter((content): content is TextContent => content.type === "text")
 			.map(content => content.text)
 			.join("\n");
-
+		// A trailing question asks the user for input or confirmation
+		// and waits on a reply: a normal end of turn in both modes, never judged.
+		if (forkLastLineHasQuestion(text)) {
+			this.#unexpectedStopRetryCount = 0;
+			return false;
+		}
 		// A thinking-only terminal turn has no visible assistant message, so both
 		// mechanical and smart modes retry it directly, whether or not the provider
-		// exposed its reasoning text. Only a turn with visible text is gated on the
-		// mode and the judge. Tool-call turns never reach this path:
-		// isUnexpectedStopCandidate excludes them, including forced tools.
-		if (hasNonWhitespace(text)) {
+		// exposed its reasoning text. Only a non-truncated text turn is gated on the
+		// mode and the judge: a trailing colon/ellipsis ended mid-thought, so those
+		// skip both and fall through to the nudge below. Tool-call turns never reach
+		// this path: isUnexpectedStopCandidate excludes them, including forced tools.
+		if (hasNonWhitespace(text) && !forkHasTruncatedSuffix(text)) {
 			if (mode === "mechanical") {
 				this.#unexpectedStopRetryCount = 0;
 				return false;
@@ -1398,7 +1406,7 @@ export class TurnRecovery {
 		}
 
 		this.#unexpectedStopRetryCount++;
-		if (this.#unexpectedStopRetryCount > UNEXPECTED_STOP_MAX_RETRIES) {
+		if (this.#unexpectedStopRetryCount > this.#unexpectedStopMaxRetries()) {
 			logger.warn("Assistant returned unexpected stop after retry cap", {
 				attempts: this.#unexpectedStopRetryCount - 1,
 				model: assistantMessage.model,
@@ -1431,10 +1439,16 @@ export class TurnRecovery {
 		return undefined;
 	}
 
+	#unexpectedStopMaxRetries(): number {
+		return forkUnexpectedStopMaxRetries(this.#host.settings);
+	}
+	#turnRecoveryMaxRetries(): number {
+		return forkTurnRecoveryMaxRetries(this.#host.settings);
+	}
 	#unexpectedStopRetryReminder(): string {
 		return prompt.render(unexpectedStopRetryTemplate, {
 			retryCount: this.#unexpectedStopRetryCount,
-			maxRetries: UNEXPECTED_STOP_MAX_RETRIES,
+			maxRetries: this.#unexpectedStopMaxRetries(),
 		});
 	}
 

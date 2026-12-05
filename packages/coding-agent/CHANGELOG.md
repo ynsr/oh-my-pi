@@ -6,6 +6,8 @@
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed unexpected-stop detection treating a trailing question as a premature stop; stops ending with a real question now wait for the user instead of retrying.
+- Fixed unexpected-stop detection nudging truncated stops directly and recognizing queued or deferred-action promises as premature stops.
 
 ## [19.4.4] - 2026-12-04
 
