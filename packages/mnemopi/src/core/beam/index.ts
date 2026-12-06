@@ -57,6 +57,7 @@ import type {
 	SleepResult,
 } from "./types";
 
+export { clipRecallContent } from "./recall";
 export { initBeam } from "./schema";
 export type * from "./types";
 
@@ -72,6 +73,20 @@ const DEFAULT_CONFIG: BeamConfig = {
 	maxEpisodeChars: 100_000,
 	proactiveLinking: false,
 };
+
+/** Adapts an {@link AnnotationStore} on `db` to the beam annotations surface; the default when callers inject none. */
+export function buildBeamAnnotations(db: Database, dbPath: string | undefined): BeamMemoryState["annotations"] {
+	const annotationStore = new AnnotationStore({ db, dbPath });
+	return {
+		add: (memoryId, kind, value, writeOptions) =>
+			annotationStore.add(memoryId, kind, value, writeOptions?.source, writeOptions?.confidence),
+		addMany: (memoryId, kind, values, writeOptions) =>
+			annotationStore.addMany(memoryId, kind, values, writeOptions?.source, writeOptions?.confidence),
+		queryByMemory: (memoryId, kind) => annotationStore.queryByMemory(memoryId, kind),
+		queryByKind: (kind, value) => annotationStore.queryByKind(kind, { value }),
+		getDistinctValues: kind => annotationStore.getDistinctValues(kind),
+	};
+}
 
 function normalizeConfig(options: BeamMemoryOptions): BeamConfig {
 	const configured = options.config ?? {};
@@ -177,16 +192,7 @@ export class BeamMemory implements BeamMemoryState {
 		if (options.annotations !== undefined) {
 			this.annotations = options.annotations;
 		} else {
-			const annotationStore = new AnnotationStore({ db: this.db, dbPath: this.dbPath });
-			this.annotations = {
-				add: (memoryId, kind, value, writeOptions) =>
-					annotationStore.add(memoryId, kind, value, writeOptions?.source, writeOptions?.confidence),
-				addMany: (memoryId, kind, values, writeOptions) =>
-					annotationStore.addMany(memoryId, kind, values, writeOptions?.source, writeOptions?.confidence),
-				queryByMemory: (memoryId, kind) => annotationStore.queryByMemory(memoryId, kind),
-				queryByKind: (kind, value) => annotationStore.queryByKind(kind, { value }),
-				getDistinctValues: kind => annotationStore.getDistinctValues(kind),
-			};
+			this.annotations = buildBeamAnnotations(this.db, this.dbPath);
 		}
 		this.triples = options.triples ?? null;
 		this.episodicGraph = new EpisodicGraph({ db: this.db, dbPath: this.dbPath });

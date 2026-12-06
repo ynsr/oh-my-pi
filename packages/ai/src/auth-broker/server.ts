@@ -47,12 +47,14 @@ import {
 	clientUsageReportRequestSchema,
 	credentialBlockDeleteRequestSchema,
 	credentialBlockRequestSchema,
+	credentialDisableIfMatchesRequestSchema,
 	credentialDisableRequestSchema,
 	credentialUploadRequestSchema,
 } from "./wire-schemas";
 
 const DEFAULT_EXTERNAL_CHANGE_POLL_MS = 250;
 const AUTH_RECOVERY_REFRESH_OPTIONS = { reuseRecentMint: true } as const;
+const USAGE_PROBE_REFRESH_OPTIONS = { reason: "usage-probe" } as const;
 const TEXT_ENCODER = new TextEncoder();
 const SSE_KEEPALIVE = TEXT_ENCODER.encode(": keepalive\n\n");
 
@@ -157,6 +159,7 @@ async function parseBody<t>(
 
 const REFRESH_ROUTE = /^\/v1\/credential\/(\d+)\/refresh$/;
 const DISABLE_ROUTE = /^\/v1\/credential\/(\d+)\/disable$/;
+const DISABLE_IF_MATCHES_ROUTE = /^\/v1\/credential\/(\d+)\/disable-if-matches$/;
 const BLOCK_ROUTE = /^\/v1\/credential\/(\d+)\/block$/;
 const BLOCKS_ROUTE = /^\/v1\/credential\/(\d+)\/blocks$/;
 const STATIC_ROUTES: Record<string, true> = {
@@ -174,7 +177,9 @@ const STATIC_ROUTES: Record<string, true> = {
 /** Only known routes reach logs verbatim; unknown paths may carry caller-supplied secrets. */
 function loggablePath(pathname: string): string {
 	if (Object.hasOwn(STATIC_ROUTES, pathname)) return pathname;
-	const dynamic = [REFRESH_ROUTE, DISABLE_ROUTE, BLOCK_ROUTE, BLOCKS_ROUTE].some(route => route.test(pathname));
+	const dynamic = [REFRESH_ROUTE, DISABLE_ROUTE, DISABLE_IF_MATCHES_ROUTE, BLOCK_ROUTE, BLOCKS_ROUTE].some(route =>
+		route.test(pathname),
+	);
 	return dynamic ? pathname : "<unrouted>";
 }
 
@@ -860,7 +865,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// last fetch instead of hitting provider endpoints repeatedly.
 						// `req.signal` propagates HTTP-client disconnects all the way to the
 						// per-caller cancel without touching the shared upstream fetch.
-						const reports = (await opts.storage.usage.reports?.({ signal: req.signal })) ?? [];
+						// Credential selection only needs its own provider. Do not hold
+						// that request behind unrelated providers' cold usage probes.
+						const provider = url.searchParams.get("provider") ?? undefined;
+						const reports = (await opts.storage.usage.reports?.({ provider, signal: req.signal })) ?? [];
 						// Drop the `raw` field — it's the provider-specific upstream body,
 						// large and unstable. Everything UI-relevant lives in `limits` and
 						// `metadata`.
@@ -932,12 +940,16 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				const refreshMatch = req.method === "POST" ? pathname.match(REFRESH_ROUTE) : null;
 				if (refreshMatch) {
 					const id = Number.parseInt(refreshMatch[1], 10);
-					const authRecovery = url.searchParams.get("reason") === "auth-recovery";
+					const reason = url.searchParams.get("reason");
 					try {
 						const entry = await opts.storage.oauth.refresh(
 							id,
 							req.signal,
-							authRecovery ? AUTH_RECOVERY_REFRESH_OPTIONS : undefined,
+							reason === "auth-recovery"
+								? AUTH_RECOVERY_REFRESH_OPTIONS
+								: reason === "usage-probe"
+									? USAGE_PROBE_REFRESH_OPTIONS
+									: undefined,
 						);
 						const body: CredentialRefreshResponse = { entry };
 						logger.info("auth-broker credential refreshed", {
@@ -967,6 +979,26 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (!ok) {
 						logger.info("auth-broker disable miss", { id, peer, cause });
 						return json(404, { error: `No credential with id=${id}` });
+					}
+					logger.info("auth-broker credential disabled", { id, peer, cause });
+					const response: CredentialDisableResponse = { ok: true };
+					return json(200, response);
+				}
+				const disableIfMatchesMatch = req.method === "POST" ? pathname.match(DISABLE_IF_MATCHES_ROUTE) : null;
+				if (disableIfMatchesMatch) {
+					const id = Number.parseInt(disableIfMatchesMatch[1], 10);
+					const parsed = await parseBody(req, credentialDisableIfMatchesRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const cause =
+						parsed.data.cause && parsed.data.cause.length > 0 ? parsed.data.cause : "disabled via auth-broker";
+					const outcome = opts.storage.credentials.disableIfWireMatches(id, parsed.data.expectedData, cause);
+					if (outcome === "missing") {
+						logger.info("auth-broker disable miss", { id, peer, cause });
+						return json(404, { error: `No credential with id=${id}` });
+					}
+					if (outcome === "mismatch") {
+						logger.info("auth-broker disable skipped: credential changed", { id, peer, cause });
+						return json(409, { error: `Credential id=${id} no longer matches` });
 					}
 					logger.info("auth-broker credential disabled", { id, peer, cause });
 					const response: CredentialDisableResponse = { ok: true };

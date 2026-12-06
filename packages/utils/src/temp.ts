@@ -3,6 +3,13 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
+/**
+ * Owned temporary directory, removed via `remove()` or `using`/`await using`.
+ *
+ * Prefixes follow `mkdtemp`: `"@name-"` creates under the OS temp dir, any other
+ * prefix is a path (a bare `"name-"` lands in the process cwd), and no prefix
+ * means `"@pi-temp-"`.
+ */
 export class TempDir {
 	#path: string;
 	private constructor(path: string) {
@@ -66,15 +73,11 @@ export class TempDir {
 	}
 }
 
-const kTempDir = os.tmpdir();
+let tempDir: string | undefined;
 
 function normalizePrefix(prefix?: string): string {
-	if (!prefix) {
-		return `${kTempDir}${path.sep}pi-temp-`;
-	} else if (prefix.startsWith("@")) {
-		return path.join(kTempDir, prefix.slice(1));
-	}
-	return prefix;
+	if (prefix && !prefix.startsWith("@")) return prefix;
+	return path.join((tempDir ??= os.tmpdir()), prefix ? prefix.slice(1) : "pi-temp-");
 }
 
 const kRemoveOptions = { recursive: true, force: true } as const;
